@@ -49,10 +49,19 @@ $holdPattern = '^(scripts|logs)(/|$)' +
   '|(^|/)(HEAD|[^/]*\.(ps1|psm1|psd1|bat|cmd|com|vbs|vbe|jse|wsf|exe|dll|scr|msi|lnk|reg))$'
 $script:LastOutput = ''
 
+# Windows refuses the write while someone else reads the log. Try again for a
+# second, then keep the lines for the next call: it must not stop a deployment.
+$script:unwritten = @()
 function Write-Log {
   param([string]$Message)
-  $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
-  Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8
+  $script:unwritten += '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+  for ($i = 0; $i -lt 20; $i++) {
+    try {
+      Add-Content -LiteralPath $logFile -Value $script:unwritten -Encoding UTF8 -ErrorAction Stop
+      $script:unwritten = @()
+      return
+    } catch { Start-Sleep -Milliseconds 50 }
+  }
 }
 
 # Keep one previous generation (auto-deploy.log.1) once the log grows too big.

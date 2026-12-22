@@ -65,7 +65,8 @@ $saved = $env:PATH, $env:LOCALAPPDATA
 try {
   $bin = Join-Path $root 'bin'
   New-Item -ItemType Directory -Path $bin, $dev -Force | Out-Null
-  Set-Content -LiteralPath (Join-Path $bin 'docker.cmd') -Value "@echo %*>>`"$dockerLog`"", '@exit /b 0' -Encoding ASCII
+  Set-Content -LiteralPath (Join-Path $bin 'docker.cmd') -Encoding ASCII -Value @(
+    "@echo %*>>`"$dockerLog`"", '@if "%1"=="compose" for /L %%i in (1,1,60) do @echo build line %%i', '@exit /b 0')
   $env:PATH = "$bin;$env:PATH"
   $env:LOCALAPPDATA = Join-Path $root 'local'
   foreach ($who in 'AUTHOR', 'COMMITTER') {
@@ -88,6 +89,14 @@ try {
     Assert-Run 'nothing new: nothing happens' $first $false
     $c = Push-Change @('src\a.ts', 'VERSION.txt', 'docs\auto-deploy.md', 'services\kazumi-bridge\app.py')
     Assert-Run 'ordinary change deploys by itself' $c $true
+
+    $c = Push-Change @('src\a.ts')
+    $log = Join-Path $nuc 'logs\auto-deploy.log'
+    Add-Content -LiteralPath $log -Value (1..3000 | ForEach-Object { 'filler ' + 'x' * 80 }) -Encoding UTF8
+    $reader = Start-Job -ArgumentList $log -ScriptBlock { while ($true) { Get-Content -LiteralPath $args[0] | Out-Null; 'read' } }
+    while (-not (Receive-Job $reader)) { Start-Sleep -Milliseconds 200 }
+    Assert-Run 'someone reading the log does not stop a deployment' $c $true
+    Stop-Job $reader; Remove-Job $reader
 
     $held = Push-Change @('docker-compose.yml')
     Assert-Run 'compose change is held' $c $false $held
