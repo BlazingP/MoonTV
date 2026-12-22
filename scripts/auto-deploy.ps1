@@ -7,8 +7,12 @@
   Never resets, stashes or discards anything: it only fast-forwards a clean
   checkout. Logs go to <repo>\logs\auto-deploy.log.
 
+  A push that touches files deciding what runs on this PC itself (compose files,
+  Dockerfiles, this script...) is held until a person approves that exact commit.
+  See docs/auto-deploy.md.
+
   Exit codes: 0 = up to date / deployed / skipped (another run active),
-              1 = refused or failed (see log).
+              1 = refused, held or failed (see log).
 #>
 [CmdletBinding()]
 param(
@@ -35,6 +39,14 @@ $deployedFile = Join-Path $logDir 'deployed-sha'
 # Commit whose docker compose run failed; not rebuilt again until a new commit
 # arrives, so a broken build doesn't rebuild every interval.
 $failedFile = Join-Path $logDir 'failed-sha'
+# First line: the commit waiting for approval. Other lines: the files to look at.
+$heldFile = Join-Path $logDir 'held'
+# The commit a person approved. Outside the repo, so nothing pushed can write it.
+$approvedFile = Join-Path $env:LOCALAPPDATA 'MoonTV\approved-sha'
+# Everything else in the repo only ever runs inside the containers.
+$holdPattern = '^(scripts|logs)(/|$)' +
+  '|(^|/)([^/]*dockerfile[^/]*|[^/]*compose[^/]*\.ya?ml|\.env[^/]*|\.dockerignore|\.git(attributes|modules|config)|\.lfsconfig)(/|$)' +
+  '|(^|/)(HEAD|[^/]*\.(ps1|psm1|psd1|bat|cmd|com|vbs|vbe|jse|wsf|exe|dll|scr|msi|lnk|reg))$'
 $script:LastOutput = ''
 
 function Write-Log {
@@ -93,6 +105,26 @@ function Get-MarkerSha {
   return (Get-Content -LiteralPath $Path -Raw).Trim()
 }
 
+function Test-Ancestor {
+  param([string]$Older, [string]$Newer)
+  return (Invoke-Native -Exe 'git' -Arguments @('merge-base', '--is-ancestor', $Older, $Newer) -Quiet) -eq 0
+}
+
+# Changed files that need a person's approval before $Remote may be checked out.
+function Get-FilesToApprove {
+  param([string]$Local, [string]$Remote)
+  $base = $Local
+  $approved = Get-MarkerSha $approvedFile
+  # An approved commit on the way to $Remote was already looked at: only what
+  # came after it counts.
+  if ($approved -match '^[0-9a-f]{40}$' -and (Test-Ancestor $Local $approved) -and (Test-Ancestor $approved $Remote)) {
+    $base = $approved
+  }
+  # quotepath keeps the output ASCII, so an odd file name can't garble the list.
+  $changed = Get-GitOutput @('-c', 'core.quotepath=on', 'diff', '--name-only', '--no-renames', $base, $Remote)
+  return @($changed -split "`n" | ForEach-Object { $_.Trim('"') } | Where-Object { $_ -match $holdPattern })
+}
+
 function Test-LockStale {
   if (-not (Test-Path -LiteralPath $lockFile)) { return $true }
   $age = (Get-Date) - (Get-Item -LiteralPath $lockFile).LastWriteTime
@@ -126,6 +158,11 @@ function Enter-Lock {
 function Invoke-Deploy {
   $env:GIT_TERMINAL_PROMPT = '0'    # fail instead of hanging on a credential prompt
   $env:BUILDKIT_PROGRESS = 'plain'  # readable build output in the log
+  # buildx runs git inside every build context to label the image. A pushed folder
+  # that looks like a bare repository (HEAD, config, objects, refs) would then
+  # have its config obeyed on this PC, commands included.
+  $env:BUILDX_GIT_INFO = 'false'
+  $env:BUILDX_GIT_LABELS = 'false'
   $remoteRef = "refs/remotes/origin/$Branch"
 
   $code = Invoke-Native -Exe 'git' -Arguments @('fetch', 'origin', "+refs/heads/${Branch}:$remoteRef")
@@ -133,12 +170,15 @@ function Invoke-Deploy {
 
   $local = Get-GitOutput @('rev-parse', 'HEAD')
   $remote = Get-GitOutput @('rev-parse', $remoteRef)
+  $waiting = ''
+  if (Test-Path -LiteralPath $heldFile) { $waiting = "$(Get-Content -LiteralPath $heldFile -TotalCount 1)".Trim() }
   if ($local -eq $remote) {
+    Remove-Item -LiteralPath $heldFile -Force -ErrorAction SilentlyContinue
     if ($local -eq (Get-MarkerSha $deployedFile)) { return 0 }
     if ($local -eq (Get-MarkerSha $failedFile)) { return 0 }
   }
 
-  if ($local -ne $remote) {
+  if ($local -ne $remote -and $waiting -ne $remote) {
     Write-Log "New commits on origin/${Branch}: $($local.Substring(0, 7)) -> $($remote.Substring(0, 7))"
   }
 
@@ -159,11 +199,23 @@ function Invoke-Deploy {
       return 1
     }
 
-    $code = Invoke-Native -Exe 'git' -Arguments @('pull', '--ff-only', 'origin', $Branch)
-    if ($code -ne 0) {
-      Write-Log "git pull --ff-only failed (exit $code); not a fast-forward?"
+    $files = @(Get-FilesToApprove -Local $local -Remote $remote)
+    if ($files.Count -gt 0) {
+      if ($waiting -ne $remote) {
+        Write-Log "HELD: $($remote.Substring(0, 7)) changes files that decide what runs on this PC; waiting for approval: $($files -join ', ')"
+        Set-Content -LiteralPath $heldFile -Value (@($remote) + $files) -Encoding ASCII
+      }
       return 1
     }
+
+    if ($waiting) { Write-Log "No longer held; taking $($remote.Substring(0, 7))." }
+    # Take exactly the commit that was checked, not whatever origin has by now.
+    $code = Invoke-Native -Exe 'git' -Arguments @('merge', '--ff-only', $remote)
+    if ($code -ne 0) {
+      Write-Log "git merge --ff-only failed (exit $code); not a fast-forward?"
+      return 1
+    }
+    Remove-Item -LiteralPath $heldFile -Force -ErrorAction SilentlyContinue
   }
 
   # Docker Desktop can take a minute to start after logon; wait for the next run.
